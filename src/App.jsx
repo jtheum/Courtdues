@@ -76,40 +76,67 @@ export default function CourtDues() {
   const [tab, setTab] = useState("roster"); // roster | sessions | courts | settings
   const [viewTab, setViewTab] = useState("sessions"); // sessions | upcoming
   const [copied, setCopied] = useState(false);
+  const [ready, setReady] = useState(false); // true only after a successful load — gates writes
 
   // ---- load + live updates ----
   useEffect(() => {
-    (async () => {
-      let loaded = null;
-      try {
-        const { data: row, error } = await supabase
-          .from("boards")
-          .select("data")
-          .eq("slug", SLUG)
-          .single();
-        if (!error && row) loaded = row.data;
-      } catch (e) {
-        /* no board yet — start fresh */
+    let cancelled = false;
+
+    const load = async (attempt = 0) => {
+      const { data: row, error } = await supabase
+        .from("boards")
+        .select("data")
+        .eq("slug", SLUG)
+        .maybeSingle();
+      if (cancelled) return;
+
+      if (error) {
+        // Load FAILED (e.g. database waking from pause, network blip). Do NOT
+        // seed, do NOT write anything — that's how data used to get wiped.
+        // Keep whatever we already have, show a notice, and retry.
+        setSaveErr("Reconnecting to the board…");
+        setLoading(false);
+        if (attempt < 6) setTimeout(() => load(attempt + 1), 1500 * (attempt + 1));
+        return;
       }
-      let next = { ...empty, ...(loaded || {}) };
-      if (!next.seeded && (!next.courts || next.courts.length === 0)) {
-        next = {
-          ...next,
-          courts: DEFAULT_COURTS.map((name) => ({ id: uid(), name, cost: 0 })),
-          seeded: true,
-        };
-        try {
-          await supabase.from("boards").upsert({ slug: SLUG, data: next });
-        } catch (e) {
-          /* seeding is best-effort */
+
+      setSaveErr("");
+
+      if (row && row.data) {
+        setData({ ...empty, ...row.data });
+        setReady(true);
+        setLoading(false);
+        return;
+      }
+
+      // No row exists. Create it with INSERT (which can NEVER overwrite an
+      // existing board — if one appears, the insert fails and we re-read).
+      const blank = {
+        ...empty,
+        courts: DEFAULT_COURTS.map((name) => ({ id: uid(), name, cost: 0 })),
+        seeded: true,
+      };
+      const { error: insErr } = await supabase.from("boards").insert({ slug: SLUG, data: blank });
+      if (cancelled) return;
+      if (insErr) {
+        // Board already exists (or we can't create it) — re-read rather than
+        // assume empty.
+        const re = await supabase.from("boards").select("data").eq("slug", SLUG).maybeSingle();
+        if (!cancelled && re.data && re.data.data) {
+          setData({ ...empty, ...re.data.data });
+          setReady(true);
         }
+        setLoading(false);
+        return;
       }
-      setData(next);
+      setData(blank);
+      setReady(true);
       setLoading(false);
-    })();
+    };
+
+    load();
 
     // Push live changes to anyone else viewing the board.
-    // (Harmless no-op if you haven't enabled Realtime for the table.)
     const channel = supabase
       .channel("courtdues-board")
       .on(
@@ -120,7 +147,17 @@ export default function CourtDues() {
         }
       )
       .subscribe();
+
+    // If the tab was backgrounded/asleep, re-load on return so a stale copy
+    // can't be written back over newer data.
+    const onVisible = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+
     return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", onVisible);
       supabase.removeChannel(channel);
     };
   }, []);
@@ -183,6 +220,10 @@ export default function CourtDues() {
   };
 
   const persist = async (next) => {
+    if (!ready) {
+      setSaveErr("Still loading the board — give it a second and try again.");
+      return;
+    }
     setData(next);
     try {
       const { error } = await supabase
@@ -287,6 +328,10 @@ export default function CourtDues() {
   // plain UPDATE (not upsert) so anonymous writers are allowed by the DB guard,
   // which permits attendance-only changes and blocks any money edits.
   const toggleAttendee = async (sessionId, playerId) => {
+    if (!ready) {
+      setSaveErr("Still loading the board — give it a second and try again.");
+      return;
+    }
     const next = {
       ...data,
       sessions: data.sessions.map((s) =>
