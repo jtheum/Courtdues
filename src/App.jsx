@@ -1030,6 +1030,22 @@ function EmptyNote({ text }) {
   );
 }
 
+// Explicit In/Out toggle shown next to a player's name.
+function InOutToggle({ on, onClick }) {
+  return (
+    <button
+      onClick={onClick}
+      className={`shrink-0 text-[11px] font-bold px-2.5 py-0.5 rounded-full border transition-colors ${
+        on
+          ? "bg-emerald-600/20 border-emerald-700 text-emerald-300 hover:bg-emerald-600/30"
+          : "bg-stone-800 border-stone-700 text-stone-400 hover:bg-stone-700"
+      }`}
+    >
+      {on ? "In" : "Out"}
+    </button>
+  );
+}
+
 /* ---------- Add to home screen prompt ---------- */
 
 function InstallPrompt() {
@@ -1197,7 +1213,7 @@ function SessionsBreakdown({ sessions, players, payments, onToggleAttendee }) {
               <div className="px-3 pb-3">
                 <div className="border-t border-stone-800 pt-2">
                   <div className="text-[11px] text-stone-500 mb-1">
-                    Tap your name to check in or out.
+                    Find your name and tap In or Out.
                   </div>
                   {players.length === 0 ? (
                     <p className="text-xs text-stone-500">No players yet.</p>
@@ -1207,25 +1223,16 @@ function SessionsBreakdown({ sessions, players, payments, onToggleAttendee }) {
                       const due = dueFor(p.id);
                       const paid = due < 0.001;
                       return (
-                        <button
+                        <div
                           key={p.id}
-                          onClick={() => onToggleAttendee(s.id, p.id)}
-                          className="w-full flex items-center justify-between py-1.5 text-sm"
+                          className="w-full flex items-center justify-between gap-2 py-1.5 text-sm"
                         >
-                          <span className="flex items-center gap-2 min-w-0">
-                            <span
-                              className={`flex items-center justify-center h-4 w-4 rounded-full border text-[9px] shrink-0 ${
-                                inSession
-                                  ? "bg-orange-500 border-orange-500 text-stone-950"
-                                  : "border-stone-600 text-transparent"
-                              }`}
-                            >
-                              ✓
-                            </span>
+                          <div className="flex items-center gap-2 min-w-0">
                             <span className={inSession ? "text-stone-200" : "text-stone-500"}>
                               {p.name}
                             </span>
-                          </span>
+                            <InOutToggle on={inSession} onClick={() => onToggleAttendee(s.id, p.id)} />
+                          </div>
                           {inSession && (
                             <span className="flex items-baseline gap-2 shrink-0">
                               <span className="font-mono text-stone-400">{money(share)}</span>
@@ -1240,7 +1247,7 @@ function SessionsBreakdown({ sessions, players, payments, onToggleAttendee }) {
                               ) : null}
                             </span>
                           )}
-                        </button>
+                        </div>
                       );
                     })
                   )}
@@ -1305,31 +1312,22 @@ function UpcomingSessions({ sessions, players, onToggleAttendee }) {
 
             {isOpen && (
               <div className="mt-2 border-t border-stone-800 pt-2">
-                <div className="text-[11px] text-stone-500 mb-1">Tap your name to check in or out.</div>
+                <div className="text-[11px] text-stone-500 mb-1">Find your name and tap In or Out.</div>
                 {players.length === 0 ? (
                   <p className="text-xs text-stone-500">No players yet.</p>
                 ) : (
                   players.map((p) => {
                     const inSession = (s.attendees || []).includes(p.id);
                     return (
-                      <button
+                      <div
                         key={p.id}
-                        onClick={() => onToggleAttendee(s.id, p.id)}
-                        className="w-full flex items-center gap-2 py-1.5 text-sm text-left"
+                        className="w-full flex items-center justify-between gap-2 py-1.5 text-sm"
                       >
-                        <span
-                          className={`flex items-center justify-center h-4 w-4 rounded-full border text-[9px] shrink-0 ${
-                            inSession
-                              ? "bg-orange-500 border-orange-500 text-stone-950"
-                              : "border-stone-600 text-transparent"
-                          }`}
-                        >
-                          ✓
-                        </span>
                         <span className={inSession ? "text-stone-200" : "text-stone-500"}>
                           {p.name}
                         </span>
-                      </button>
+                        <InOutToggle on={inSession} onClick={() => onToggleAttendee(s.id, p.id)} />
+                      </div>
                     );
                   })
                 )}
