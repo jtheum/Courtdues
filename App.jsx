@@ -16,6 +16,31 @@ const slugify = (s) =>
 const groupUrl = (slug) =>
   slug === "main" ? window.location.origin + "/" : window.location.origin + "/?g=" + slug;
 
+// Co-manager invite: a secret token in the link (?invite=…). We store only its
+// SHA-256 HASH on the board (safe to be public); the raw token lives only in
+// the link, and the server verifies it to add the opener as a manager.
+const INVITE_TOKEN = new URLSearchParams(window.location.search).get("invite") || "";
+const inviteUrl = (slug, token) =>
+  (slug === "main"
+    ? window.location.origin + "/?invite="
+    : window.location.origin + "/?g=" + slug + "&invite=") + token;
+const randomToken = () =>
+  [...crypto.getRandomValues(new Uint8Array(16))]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+const sha256hex = async (str) => {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+};
+// Remove the invite token from the address bar once it's been used.
+const clearInviteParam = () => {
+  const u = new URL(window.location.href);
+  if (u.searchParams.has("invite")) {
+    u.searchParams.delete("invite");
+    window.history.replaceState({}, "", u.pathname + u.search);
+  }
+};
+
 const todayISO = () => new Date().toISOString().slice(0, 10);
 const uid = () =>
   (crypto.randomUUID && crypto.randomUUID()) ||
@@ -76,40 +101,67 @@ export default function CourtDues() {
   const [tab, setTab] = useState("roster"); // roster | sessions | courts | settings
   const [viewTab, setViewTab] = useState("sessions"); // sessions | upcoming
   const [copied, setCopied] = useState(false);
+  const [ready, setReady] = useState(false); // true only after a successful load — gates writes
 
   // ---- load + live updates ----
   useEffect(() => {
-    (async () => {
-      let loaded = null;
-      try {
-        const { data: row, error } = await supabase
-          .from("boards")
-          .select("data")
-          .eq("slug", SLUG)
-          .single();
-        if (!error && row) loaded = row.data;
-      } catch (e) {
-        /* no board yet — start fresh */
+    let cancelled = false;
+
+    const load = async (attempt = 0) => {
+      const { data: row, error } = await supabase
+        .from("boards")
+        .select("data")
+        .eq("slug", SLUG)
+        .maybeSingle();
+      if (cancelled) return;
+
+      if (error) {
+        // Load FAILED (e.g. database waking from pause, network blip). Do NOT
+        // seed, do NOT write anything — that's how data used to get wiped.
+        // Keep whatever we already have, show a notice, and retry.
+        setSaveErr("Reconnecting to the board…");
+        setLoading(false);
+        if (attempt < 6) setTimeout(() => load(attempt + 1), 1500 * (attempt + 1));
+        return;
       }
-      let next = { ...empty, ...(loaded || {}) };
-      if (!next.seeded && (!next.courts || next.courts.length === 0)) {
-        next = {
-          ...next,
-          courts: DEFAULT_COURTS.map((name) => ({ id: uid(), name, cost: 0 })),
-          seeded: true,
-        };
-        try {
-          await supabase.from("boards").upsert({ slug: SLUG, data: next });
-        } catch (e) {
-          /* seeding is best-effort */
+
+      setSaveErr("");
+
+      if (row && row.data) {
+        setData({ ...empty, ...row.data });
+        setReady(true);
+        setLoading(false);
+        return;
+      }
+
+      // No row exists. Create it with INSERT (which can NEVER overwrite an
+      // existing board — if one appears, the insert fails and we re-read).
+      const blank = {
+        ...empty,
+        courts: DEFAULT_COURTS.map((name) => ({ id: uid(), name, cost: 0 })),
+        seeded: true,
+      };
+      const { error: insErr } = await supabase.from("boards").insert({ slug: SLUG, data: blank });
+      if (cancelled) return;
+      if (insErr) {
+        // Board already exists (or we can't create it) — re-read rather than
+        // assume empty.
+        const re = await supabase.from("boards").select("data").eq("slug", SLUG).maybeSingle();
+        if (!cancelled && re.data && re.data.data) {
+          setData({ ...empty, ...re.data.data });
+          setReady(true);
         }
+        setLoading(false);
+        return;
       }
-      setData(next);
+      setData(blank);
+      setReady(true);
       setLoading(false);
-    })();
+    };
+
+    load();
 
     // Push live changes to anyone else viewing the board.
-    // (Harmless no-op if you haven't enabled Realtime for the table.)
     const channel = supabase
       .channel("courtdues-board")
       .on(
@@ -120,7 +172,17 @@ export default function CourtDues() {
         }
       )
       .subscribe();
+
+    // If the tab was backgrounded/asleep, re-load on return so a stale copy
+    // can't be written back over newer data.
+    const onVisible = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+
     return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", onVisible);
       supabase.removeChannel(channel);
     };
   }, []);
@@ -134,12 +196,26 @@ export default function CourtDues() {
       setBoardUnclaimed(!!unclaimed);
       return;
     }
-    const { data: mine } = await supabase
+    let { data: mine } = await supabase
       .from("board_managers")
       .select("user_id")
       .eq("board_slug", SLUG)
       .eq("user_id", sess.user.id)
       .maybeSingle();
+
+    // Opened a co-manager invite link and not yet a manager? Redeem it.
+    if (!mine && INVITE_TOKEN) {
+      const { data: ok } = await supabase.rpc("accept_manager_invite", {
+        p_slug: SLUG,
+        p_token: INVITE_TOKEN,
+      });
+      if (ok) {
+        mine = { user_id: sess.user.id };
+        setMode("manage");
+      }
+      clearInviteParam();
+    }
+
     setIsManager(!!mine);
     if (!mine) {
       const { data: unclaimed } = await supabase.rpc("board_is_unclaimed", { p_slug: SLUG });
@@ -183,6 +259,10 @@ export default function CourtDues() {
   };
 
   const persist = async (next) => {
+    if (!ready) {
+      setSaveErr("Still loading the board — give it a second and try again.");
+      return;
+    }
     setData(next);
     try {
       const { error } = await supabase
@@ -287,6 +367,10 @@ export default function CourtDues() {
   // plain UPDATE (not upsert) so anonymous writers are allowed by the DB guard,
   // which permits attendance-only changes and blocks any money edits.
   const toggleAttendee = async (sessionId, playerId) => {
+    if (!ready) {
+      setSaveErr("Still loading the board — give it a second and try again.");
+      return;
+    }
     const next = {
       ...data,
       sessions: data.sessions.map((s) =>
@@ -339,8 +423,27 @@ export default function CourtDues() {
 
   const setGroupName = (name) => persist({ ...data, name });
   const setRate = (r) => persist({ ...data, rate: Math.max(0, num(r)) });
+  const setPay = (patch) => persist({ ...data, pay: { ...(data.pay || {}), ...patch } });
 
   const displayName = data.name || (SLUG === "main" ? "Main" : SLUG);
+
+  // ---- co-manager invites ----
+  // Create a fresh invite link: store the token's hash on the board, hand back
+  // the link carrying the raw token.
+  const createInvite = async () => {
+    const token = randomToken();
+    const hash = await sha256hex(token);
+    await persist({ ...data, inviteHash: hash });
+    return inviteUrl(SLUG, token);
+  };
+  const revokeInvite = () => persist({ ...data, inviteHash: "" });
+  const listManagers = async () => {
+    const { data: rows } = await supabase.rpc("list_board_managers", { p_slug: SLUG });
+    return rows || [];
+  };
+  const removeManager = async (userId) => {
+    await supabase.from("board_managers").delete().eq("board_slug", SLUG).eq("user_id", userId);
+  };
 
   // Create a blank group. If claimForSelf is true, you become its manager.
   // If false, it's left unclaimed so another person can sign in and claim it.
@@ -424,6 +527,15 @@ export default function CourtDues() {
     });
     lines.push("");
     lines.push(`Outstanding total: ${money(totals.outstanding)}`);
+    const pay = data.pay || {};
+    const payParts = [];
+    if (pay.venmo) payParts.push(`Venmo @${pay.venmo.replace(/^@/, "")}`);
+    if (pay.cashapp) payParts.push(`Cash App $${pay.cashapp.replace(/^\$/, "")}`);
+    if (pay.applepay) payParts.push(`Apple Cash ${pay.applepay}`);
+    if (payParts.length) {
+      lines.push("");
+      lines.push(`Pay: ${payParts.join(" · ")}`);
+    }
     const text = lines.join("\n");
     navigator.clipboard?.writeText(text).then(
       () => {
@@ -512,6 +624,8 @@ export default function CourtDues() {
               ))}
             </div>
 
+            <PayLinks pay={data.pay} />
+
             {viewTab === "sessions" && (
               <>
                 <NextGameCard game={nextGame} sessionCount={data.sessions.length} />
@@ -543,7 +657,11 @@ export default function CourtDues() {
             )}
 
             {viewTab === "upcoming" && (
-              <UpcomingSessions sessions={data.sessions} players={data.players} />
+              <UpcomingSessions
+                sessions={data.sessions}
+                players={data.players}
+                onToggleAttendee={toggleAttendee}
+              />
             )}
           </>
         )}
@@ -613,8 +731,16 @@ export default function CourtDues() {
                 onSetGroupName={setGroupName}
                 rate={data.rate != null ? data.rate : 10}
                 onSetRate={setRate}
+                pay={data.pay || {}}
+                onSetPay={setPay}
                 onCreateGroup={createGroup}
                 onListGroups={listGroups}
+                onCreateInvite={createInvite}
+                onRevokeInvite={revokeInvite}
+                hasInvite={!!(data.inviteHash && data.inviteHash.length)}
+                onListManagers={listManagers}
+                onRemoveManager={removeManager}
+                myUserId={session && session.user && session.user.id}
                 email={session && session.user && session.user.email}
                 onSignOut={signOut}
               />
@@ -676,6 +802,75 @@ function NextGameCard({ game, sessionCount = 0 }) {
       <div className="mt-1.5 text-[11px] text-stone-500">
         {attCount(game)} player{attCount(game) === 1 ? "" : "s"} in for this one
       </div>
+    </div>
+  );
+}
+
+function PayLinks({ pay }) {
+  const [copied, setCopied] = useState("");
+  if (!pay) return null;
+  const venmo = (pay.venmo || "").replace(/^@/, "").trim();
+  const cashapp = (pay.cashapp || "").replace(/^\$/, "").trim();
+  const apple = (pay.applepay || "").trim();
+  const appleIsPhone = apple && !apple.includes("@") && /\d/.test(apple);
+  const appleTel = apple.replace(/[^\d+]/g, "");
+  if (!venmo && !cashapp && !apple) return null;
+
+  const copy = (val, key) => {
+    navigator.clipboard?.writeText(val).then(() => {
+      setCopied(key);
+      setTimeout(() => setCopied(""), 1500);
+    });
+  };
+
+  return (
+    <div className="mt-4 rounded-xl border border-stone-800 bg-stone-900 p-3">
+      <div className="text-[11px] uppercase tracking-widest text-stone-500 mb-2">Pay your dues</div>
+      <div className="flex flex-wrap gap-2">
+        {venmo && (
+          <a
+            href={`https://venmo.com/u/${venmo}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-sky-600 text-white hover:bg-sky-500"
+          >
+            Venmo
+          </a>
+        )}
+        {cashapp && (
+          <a
+            href={`https://cash.app/$${cashapp}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-500"
+          >
+            Cash App
+          </a>
+        )}
+        {apple &&
+          (appleIsPhone ? (
+            <a
+              href={`sms:${appleTel}`}
+              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-stone-700 text-stone-100 hover:bg-stone-600"
+            >
+              Apple Cash
+            </a>
+          ) : (
+            <button
+              onClick={() => copy(apple, "apple")}
+              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-stone-700 text-stone-100 hover:bg-stone-600"
+            >
+              {copied === "apple" ? "Copied ✓" : `Apple Cash: ${apple}`}
+            </button>
+          ))}
+      </div>
+      {apple && (
+        <p className="mt-1.5 text-[11px] text-stone-500">
+          {appleIsPhone
+            ? "Apple Cash opens Messages to that number — tap the Apple Cash icon and enter the amount."
+            : "Apple Cash: send to that email in Messages."}
+        </p>
+      )}
     </div>
   );
 }
@@ -1059,9 +1254,9 @@ function SessionsBreakdown({ sessions, players, payments, onToggleAttendee }) {
   );
 }
 
-function UpcomingSessions({ sessions, players }) {
+function UpcomingSessions({ sessions, players, onToggleAttendee }) {
+  const [open, setOpen] = useState(null);
   const t = todayISO();
-  const pmap = Object.fromEntries(players.map((p) => [p.id, p.name]));
   const upcoming = [...sessions]
     .filter((s) => s.date && s.date >= t)
     .sort((a, b) => a.date.localeCompare(b.date) || (a.time || "").localeCompare(b.time || ""));
@@ -1076,7 +1271,7 @@ function UpcomingSessions({ sessions, players }) {
   return (
     <div className="mt-4 space-y-3">
       {upcoming.map((s) => {
-        const names = (s.attendees || []).map((id) => pmap[id]).filter(Boolean);
+        const isOpen = open === s.id;
         return (
           <div key={s.id} className="rounded-2xl border border-stone-800 bg-stone-900 p-4">
             <div className="flex items-baseline justify-between">
@@ -1097,19 +1292,47 @@ function UpcomingSessions({ sessions, players }) {
                 <span>{s.place}</span>
               </div>
             )}
-            <div className="mt-2 text-[11px] text-stone-500">
-              {money(sessionTotal(s))} court · {attCount(s)} player{attCount(s) === 1 ? "" : "s"} in
-            </div>
-            {names.length > 0 && (
-              <div className="mt-2 flex flex-wrap gap-1.5">
-                {names.map((n) => (
-                  <span
-                    key={n}
-                    className="text-[11px] px-2 py-0.5 rounded-full bg-stone-800 text-stone-300"
-                  >
-                    {n}
-                  </span>
-                ))}
+            <button
+              onClick={() => setOpen(isOpen ? null : s.id)}
+              className="mt-2 flex items-center gap-1.5 text-[11px] text-stone-500 hover:text-stone-300"
+            >
+              {attCount(s)} player{attCount(s) === 1 ? "" : "s"} in
+              <span className="text-orange-400 font-semibold">
+                · {isOpen ? "hide" : "check in"}
+              </span>
+              <span className="text-stone-600">{isOpen ? "▲" : "▾"}</span>
+            </button>
+
+            {isOpen && (
+              <div className="mt-2 border-t border-stone-800 pt-2">
+                <div className="text-[11px] text-stone-500 mb-1">Tap your name to check in or out.</div>
+                {players.length === 0 ? (
+                  <p className="text-xs text-stone-500">No players yet.</p>
+                ) : (
+                  players.map((p) => {
+                    const inSession = (s.attendees || []).includes(p.id);
+                    return (
+                      <button
+                        key={p.id}
+                        onClick={() => onToggleAttendee(s.id, p.id)}
+                        className="w-full flex items-center gap-2 py-1.5 text-sm text-left"
+                      >
+                        <span
+                          className={`flex items-center justify-center h-4 w-4 rounded-full border text-[9px] shrink-0 ${
+                            inSession
+                              ? "bg-orange-500 border-orange-500 text-stone-950"
+                              : "border-stone-600 text-transparent"
+                          }`}
+                        >
+                          ✓
+                        </span>
+                        <span className={inSession ? "text-stone-200" : "text-stone-500"}>
+                          {p.name}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
               </div>
             )}
           </div>
@@ -1882,12 +2105,42 @@ function AuthGate({ session, isManager, boardUnclaimed, groupName, onClaim, onSi
   );
 }
 
-function SettingsPanel({ slug, groupName, onSetGroupName, rate, onSetRate, onCreateGroup, onListGroups, email, onSignOut }) {
+function SettingsPanel({ slug, groupName, onSetGroupName, rate, onSetRate, pay, onSetPay, onCreateGroup, onListGroups, onCreateInvite, onRevokeInvite, hasInvite, onListManagers, onRemoveManager, myUserId, email, onSignOut }) {
   const [nameVal, setNameVal] = useState(groupName || "");
   const [nameSaved, setNameSaved] = useState(false);
   const [rateVal, setRateVal] = useState(String(rate));
   const [rateSaved, setRateSaved] = useState(false);
+  const [venmoVal, setVenmoVal] = useState((pay && pay.venmo) || "");
+  const [cashVal, setCashVal] = useState((pay && pay.cashapp) || "");
+  const [appleVal, setAppleVal] = useState((pay && pay.applepay) || "");
+  const [paySaved, setPaySaved] = useState(false);
   const [linkCopied, setLinkCopied] = useState(false);
+
+  const [managers, setManagers] = useState(null);
+  const [inviteLink, setInviteLink] = useState("");
+  const [inviteCopied, setInviteCopied] = useState(false);
+  const [makingInvite, setMakingInvite] = useState(false);
+  const refreshManagers = () => onListManagers().then(setManagers);
+  useEffect(() => {
+    let live = true;
+    onListManagers().then((m) => live && setManagers(m));
+    return () => {
+      live = false;
+    };
+  }, []);
+  const makeInvite = async () => {
+    setMakingInvite(true);
+    const url = await onCreateInvite();
+    setMakingInvite(false);
+    setInviteLink(url);
+    setInviteCopied(false);
+  };
+  const copyInvite = () => {
+    navigator.clipboard?.writeText(inviteLink).then(() => {
+      setInviteCopied(true);
+      setTimeout(() => setInviteCopied(false), 1500);
+    });
+  };
 
   const [newName, setNewName] = useState("");
   const [claimSelf, setClaimSelf] = useState(true);
@@ -2004,6 +2257,153 @@ function SettingsPanel({ slug, groupName, onSetGroupName, rate, onSetRate, onCre
           <p className="mt-1 text-[11px] text-stone-500">
             Flat amount each player owes per session, no matter how many show up.
           </p>
+        </div>
+      </div>
+
+      {/* Payment links */}
+      <div className="rounded-xl border border-stone-800 bg-stone-900 p-4">
+        <div className="text-xs uppercase tracking-widest text-stone-500 mb-2">Payment links</div>
+        <p className="text-xs text-stone-400 mb-3">
+          Shown to players so they can pay you. Leave any blank to hide it.
+        </p>
+        <div className="space-y-2">
+          <div className="flex items-center rounded-lg bg-stone-800 border border-stone-700 px-3">
+            <span className="text-stone-500 text-sm w-16 shrink-0">Venmo</span>
+            <span className="text-stone-500 text-sm">@</span>
+            <input
+              value={venmoVal}
+              onChange={(e) => setVenmoVal(e.target.value)}
+              placeholder="username"
+              className="w-full bg-transparent py-2 pl-1 text-sm outline-none"
+            />
+          </div>
+          <div className="flex items-center rounded-lg bg-stone-800 border border-stone-700 px-3">
+            <span className="text-stone-500 text-sm w-16 shrink-0">Cash App</span>
+            <span className="text-stone-500 text-sm">$</span>
+            <input
+              value={cashVal}
+              onChange={(e) => setCashVal(e.target.value)}
+              placeholder="cashtag"
+              className="w-full bg-transparent py-2 pl-1 text-sm outline-none"
+            />
+          </div>
+          <div className="flex items-center rounded-lg bg-stone-800 border border-stone-700 px-3">
+            <span className="text-stone-500 text-sm w-16 shrink-0">Apple</span>
+            <input
+              value={appleVal}
+              onChange={(e) => setAppleVal(e.target.value)}
+              placeholder="phone or email for Apple Cash"
+              className="w-full bg-transparent py-2 pl-1 text-sm outline-none"
+            />
+          </div>
+          <button
+            onClick={() => {
+              onSetPay({
+                venmo: venmoVal.trim(),
+                cashapp: cashVal.trim(),
+                applepay: appleVal.trim(),
+              });
+              setPaySaved(true);
+              setTimeout(() => setPaySaved(false), 1500);
+            }}
+            className="w-full rounded-lg bg-orange-500 text-stone-950 py-2 text-sm font-semibold hover:bg-orange-400"
+          >
+            {paySaved ? "Saved ✓" : "Save payment links"}
+          </button>
+          <p className="text-[11px] text-stone-500">
+            Apple Cash has no web link — it shows as a tap-to-copy handle players send in Messages.
+          </p>
+        </div>
+      </div>
+
+      {/* Co-managers */}
+      <div className="rounded-xl border border-stone-800 bg-stone-900 p-4">
+        <div className="text-xs uppercase tracking-widest text-stone-500 mb-2">Co-managers</div>
+        <p className="text-xs text-stone-400 mb-3">
+          Send a co-manager an invite link. They open it, sign in with their email, and can then
+          manage this group alongside you.
+        </p>
+
+        {inviteLink ? (
+          <div className="rounded-lg border border-emerald-800 bg-emerald-950/30 p-3">
+            <div className="text-[11px] uppercase tracking-widest text-stone-500 mb-1">
+              Invite link
+            </div>
+            <div className="flex gap-2">
+              <div className="flex-1 truncate rounded-lg bg-stone-950/60 border border-stone-800 px-3 py-2 text-xs text-stone-300">
+                {inviteLink}
+              </div>
+              <button
+                onClick={copyInvite}
+                className="px-4 rounded-lg bg-orange-500 text-stone-950 text-sm font-semibold hover:bg-orange-400"
+              >
+                {inviteCopied ? "Copied ✓" : "Copy"}
+              </button>
+            </div>
+            <p className="mt-2 text-[11px] text-stone-500">
+              Anyone who opens this link and signs in becomes a co-manager. Send it only to them;
+              revoke it below once they're in.
+            </p>
+          </div>
+        ) : (
+          <button
+            onClick={makeInvite}
+            disabled={makingInvite}
+            className="w-full rounded-lg bg-orange-500 text-stone-950 py-2.5 text-sm font-bold hover:bg-orange-400 disabled:opacity-40"
+          >
+            {makingInvite ? "Creating…" : "Create invite link"}
+          </button>
+        )}
+
+        {hasInvite && (
+          <button
+            onClick={() => {
+              onRevokeInvite();
+              setInviteLink("");
+            }}
+            className="mt-2 text-xs text-rose-400 hover:text-rose-300"
+          >
+            Revoke the active invite link
+          </button>
+        )}
+
+        <div className="mt-4">
+          <div className="text-[11px] uppercase tracking-widest text-stone-500 mb-2">
+            Who manages this group
+          </div>
+          {managers === null ? (
+            <p className="text-xs text-stone-500">Loading…</p>
+          ) : managers.length === 0 ? (
+            <p className="text-xs text-stone-500">Just you so far.</p>
+          ) : (
+            <div className="space-y-1.5">
+              {managers.map((m) => {
+                const isMe = m.user_id === myUserId;
+                return (
+                  <div
+                    key={m.user_id}
+                    className="flex items-center justify-between rounded-lg bg-stone-800 px-3 py-2"
+                  >
+                    <span className="text-sm text-stone-200 truncate">
+                      {m.email}
+                      {isMe && <span className="text-stone-500"> (you)</span>}
+                    </span>
+                    {!isMe && (
+                      <button
+                        onClick={async () => {
+                          await onRemoveManager(m.user_id);
+                          refreshManagers();
+                        }}
+                        className="shrink-0 text-xs px-2.5 py-1 rounded-lg bg-stone-700 text-stone-300 hover:bg-rose-900/40 hover:text-rose-300"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
 
